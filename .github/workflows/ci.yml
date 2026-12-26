@@ -34,7 +34,7 @@ jobs:
       commit_hash: ${{ steps.set_outputs.outputs.COMMIT_HASH }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
           submodules: recursive
@@ -128,11 +128,11 @@ jobs:
           submodules: recursive
 
       - name: Setup dotnet
-        uses: actions/setup-dotnet@v3
+        uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '7.0.x'
 
-      - uses: actions/cache@v3
+      - uses: actions/cache@v4
         with:
           path: ~/.nuget/packages
           # Look to see if there is a cache hit for the corresponding requirements file
@@ -155,14 +155,14 @@ jobs:
           tar -czf ./artifacts/linux-arm64.tar.gz -C publish/linux/arm64 .
 
       - name: Archive amd64 artifact
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@v4
         with:
           name: linux-amd64
           path: |
             ./artifacts/linux-amd64.tar.gz
 
       - name: Archive arm64 artifact
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@v4
         with:
           name: linux-arm64
           path: |
@@ -182,7 +182,7 @@ jobs:
 
       - name: Build and push
         id: multiarch_build
-        uses: docker/build-push-action@v4
+        uses: docker/build-push-action@v5
         with:
           context: ./publish
           platforms: linux/amd64,linux/arm64
@@ -201,18 +201,18 @@ jobs:
     if: ${{ github.event.inputs.version_level != 'commit' }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
       - name: Download amd64 artifacts
-        uses: actions/download-artifact@v3
+        uses: actions/download-artifact@v4
         with:
           name: linux-amd64
           path: ./artifacts/linux-amd64
 
       - name: Download arm64 artifacts
-        uses: actions/download-artifact@v3
+        uses: actions/download-artifact@v4
         with:
           name: linux-arm64
           path: ./artifacts/linux-arm64
