@@ -1,4 +1,5 @@
-﻿using System.Buffers;
+﻿using System.Collections.Concurrent;
+using System.Buffers;
 using System.Net.Sockets;
 using InfluxDB.LineProtocol.Client;
 using InfluxDB.LineProtocol.Payload;
@@ -206,19 +207,77 @@ public class Logger
         }
     }
     
+    /// <summary>
+    /// Readings whose TimescaleDB write failed, written again with the next reading.
+    /// About two days of daytime readings; beyond that the oldest are dropped. Kept in
+    /// memory only, so a restart during an outage loses them.
+    /// </summary>
+    private const int MaxPendingTimescale = 20_000;
+
+    private readonly ConcurrentQueue<(InverterData Data, DateTime Timestamp)> _pendingTimescale = new();
+    private readonly SemaphoreSlim _timescaleLock = new(1, 1);
+    private bool _timescaleFailing;
+
     private async Task WriteRealTimeInformationToTimescaleDb(InverterData? inverterData, DateTime timestamp,
         CancellationToken cancellationToken = default)
     {
+        if (!_timescaleDbSettings.Enabled || inverterData == null) return;
+
+        _pendingTimescale.Enqueue((inverterData, timestamp));
+        var dropped = 0;
+        while (_pendingTimescale.Count > MaxPendingTimescale && _pendingTimescale.TryDequeue(out _)) dropped++;
+        if (dropped > 0)
+            _logger.LogError("Dropped {Count} of the oldest waiting readings: TimescaleDB has been unavailable too long.", dropped);
+
+        // Readings are polled in parallel tasks: one writer at a time keeps the order.
+        await _timescaleLock.WaitAsync(cancellationToken);
         try
         {
-            if (_timescaleDbSettings.Enabled && inverterData != null)
+            var waiting = _pendingTimescale.Count;
+            var written = 0;
+            while (!cancellationToken.IsCancellationRequested && _pendingTimescale.TryPeek(out var item))
             {
                 try
                 {
-                    await using var conn = new NpgsqlConnection(_timescaleDbSettings.ConnectionString);
-                    await conn.OpenAsync(cancellationToken);
+                    await InsertToTimescaleDb(item.Data, item.Timestamp, cancellationToken);
+                }
+                catch (Exception ex)
+                {
+                    if (!_timescaleFailing)
+                        _logger.LogError(ex, "Error writing to TimescaleDB; keeping the readings and retrying with the next one.");
+                    else
+                        _logger.LogWarning("Writing to TimescaleDB still fails ({Message}); {Count} readings waiting.",
+                            ex.Message, _pendingTimescale.Count);
+                    _timescaleFailing = true;
+                    return;
+                }
 
-                    await using var cmd = new NpgsqlCommand($@"INSERT INTO {_timescaleDbSettings.TableName} 
+                _pendingTimescale.TryDequeue(out _);
+                written++;
+            }
+
+            if (_timescaleFailing && _pendingTimescale.IsEmpty)
+            {
+                _timescaleFailing = false;
+                _logger.LogInformation("TimescaleDB is available again; wrote {Count} waiting readings.", written);
+            }
+            else if (waiting > 1 && written > 0)
+            {
+                _logger.LogDebug("Wrote {Count} readings to TimescaleDB.", written);
+            }
+        }
+        finally
+        {
+            _timescaleLock.Release();
+        }
+    }
+
+    private async Task InsertToTimescaleDb(InverterData inverterData, DateTime timestamp, CancellationToken cancellationToken)
+    {
+        await using var conn = new NpgsqlConnection(_timescaleDbSettings.ConnectionString);
+        await conn.OpenAsync(cancellationToken);
+
+        await using var cmd = new NpgsqlCommand($@"INSERT INTO {_timescaleDbSettings.TableName} 
 (time, plant_id, device_id, operating_state, fault1, fault2, fault3, fault4, fault5, 
  solar_voltage_pv1, solar_current_pv1, solar_voltage_pv2, solar_current_pv2, 
  solar_power_pv1, solar_power_pv2, output_power_active, output_power_reactive, 
@@ -237,24 +296,14 @@ VALUES (@time, @plant_id, @device_id, @OperatingState, @Fault1, @Fault2, @Fault3
         @SolarTime_Total, @SolarProduction_Today, @SolarTime_Today, @InverterTemp_Module, 
         @InverterTemp_Inner, @InverterVoltage_Bus, @InverterVoltage_PV1VoltageSample, @InverterCurrent_PV1CurrentSample, @InverterCountdown_Time, @InverterAlertMessage, 
         @InputMode, @CommunicationBoardInnerMessage, @InverterInsulation_PV1, @InverterInsulation_PV2, 
-        @InverterInsulation_PV, @CountryCode)", conn);
-                    cmd.Parameters.AddWithValue("time", timestamp);
-                    cmd.Parameters.AddWithValue("plant_id", _timescaleDbSettings.PlantId);
-                    cmd.Parameters.AddWithValue("device_id", _timescaleDbSettings.DeviceId);
-                    
-                    inverterData.AddMetrics(cmd.Parameters);
+        @InverterInsulation_PV, @CountryCode)
+ON CONFLICT (time, plant_id, device_id) DO NOTHING", conn);
+        cmd.Parameters.AddWithValue("time", timestamp);
+        cmd.Parameters.AddWithValue("plant_id", _timescaleDbSettings.PlantId);
+        cmd.Parameters.AddWithValue("device_id", _timescaleDbSettings.DeviceId);
+        
+        inverterData.AddMetrics(cmd.Parameters);
 
-                    await cmd.ExecuteNonQueryAsync(cancellationToken);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "Error writing to TimescaleDB");
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Unknown error while saving data to InfluxDB");
-        }
+        await cmd.ExecuteNonQueryAsync(cancellationToken);
     }
 }
